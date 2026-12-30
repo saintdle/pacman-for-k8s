@@ -58,18 +58,49 @@ export PATH="$TOOL_DIR:$PATH"
 log() { printf '%s\n' "$*"; }
 fail() { log "FAIL: $*" >&2; return 1; }
 
+run_bounded_group() {
+  local seconds="$1" grace="$2" pid_file pgid status=0
+  shift 2
+  if ! command -v setsid >/dev/null 2>&1; then
+    timeout --signal=TERM --kill-after="${grace}s" "${seconds}s" "$@"
+    return $?
+  fi
+  [[ -d "$STATE_DIR" ]] || mkdir -p "$STATE_DIR"
+  pid_file="$(mktemp "$STATE_DIR/timeout-pgid.XXXXXX")"
+  # Run inside an isolated session and reap the process group explicitly on
+  # timeout so descendants die even under uutils timeout (uutils/coreutils#15768).
+  # shellcheck disable=SC2016
+  if setsid --wait bash -c 'pid_file=$1; grace=$2; duration=$3; shift 3; printf "%s\n" "$$" >"$pid_file"; exec timeout --foreground --signal=TERM --kill-after="$grace" "$duration" "$@"' \
+    _ "$pid_file" "${grace}s" "${seconds}s" "$@"; then
+    status=0
+  else
+    status=$?
+  fi
+  if [[ -s "$pid_file" ]]; then
+    pgid="$(cat "$pid_file")"
+  else
+    pgid=""
+  fi
+  rm -f "$pid_file"
+  if [[ "$pgid" =~ ^[0-9]+$ ]] && (( status == 124 || status == 137 || status == 143 )); then
+    kill -TERM -- "-$pgid" >/dev/null 2>&1 || true
+    kill -KILL -- "-$pgid" >/dev/null 2>&1 || true
+  fi
+  return "$status"
+}
+
 capture() {
   local name="$1"
   shift
   {
-    timeout --signal=TERM --kill-after=1s "${DIAGNOSTIC_TIMEOUT_SECONDS}s" "$@" || true
+    run_bounded_group "$DIAGNOSTIC_TIMEOUT_SECONDS" 1 "$@" || true
   } >"$EVIDENCE_DIR/$name" 2>&1
 }
 
 run_with_timeout() {
   local seconds="$1"
   shift
-  timeout --signal=TERM --kill-after="${COMMAND_KILL_GRACE_SECONDS}s" "${seconds}s" "$@"
+  run_bounded_group "$seconds" "$COMMAND_KILL_GRACE_SECONDS" "$@"
 }
 
 download_file() {
@@ -81,8 +112,8 @@ download_file() {
 }
 
 run_main_phase() {
-  timeout --signal=TERM --kill-after="${MAIN_PHASE_KILL_GRACE_SECONDS}s" \
-    "${MAIN_PHASE_TIMEOUT_SECONDS}s" env "NATIVE_BPF_RUN_TAG=$RUN_TAG" "$@"
+  run_bounded_group "$MAIN_PHASE_TIMEOUT_SECONDS" "$MAIN_PHASE_KILL_GRACE_SECONDS" \
+    env "NATIVE_BPF_RUN_TAG=$RUN_TAG" "$@"
 }
 
 start_port_forward() {
@@ -143,11 +174,11 @@ collect_diagnostics() {
       if command -v "$tool" >/dev/null 2>&1; then
         printf '%s: ' "$tool"
         case "$tool" in
-          kind) timeout --kill-after=1s 3s kind version 2>&1 || true ;;
-          kubectl) timeout --kill-after=1s 3s kubectl version --client --output=yaml 2>&1 || true ;;
-          helm) timeout --kill-after=1s 3s helm version --short 2>&1 || true ;;
-          cilium) timeout --kill-after=1s 3s cilium version --client 2>&1 || true ;;
-          docker) timeout --kill-after=1s 3s docker version --format '{{.Client.Version}} / {{.Server.Version}}' 2>&1 || true ;;
+          kind) run_bounded_group 3 1 kind version 2>&1 || true ;;
+          kubectl) run_bounded_group 3 1 kubectl version --client --output=yaml 2>&1 || true ;;
+          helm) run_bounded_group 3 1 helm version --short 2>&1 || true ;;
+          cilium) run_bounded_group 3 1 cilium version --client 2>&1 || true ;;
+          docker) run_bounded_group 3 1 docker version --format '{{.Client.Version}} / {{.Server.Version}}' 2>&1 || true ;;
         esac
       fi
     done
@@ -184,8 +215,8 @@ cleanup() {
     collect_diagnostics
   fi
   if [[ -f "$CLUSTER_ATTEMPT_MARKER" ]]; then
-    if ! timeout --signal=TERM --kill-after="${KIND_DELETE_KILL_GRACE_SECONDS}s" \
-      "${KIND_DELETE_TIMEOUT_SECONDS}s" env KUBECONFIG="$KUBECONFIG_FILE" \
+    if ! run_bounded_group "$KIND_DELETE_TIMEOUT_SECONDS" "$KIND_DELETE_KILL_GRACE_SECONDS" \
+      env KUBECONFIG="$KUBECONFIG_FILE" \
       kind delete cluster --name "$CLUSTER_NAME" >"$EVIDENCE_DIR/cleanup.log" 2>&1; then
       log "FAIL: disposable Kind cluster cleanup failed; see bounded cleanup.log" >&2
       if (( status == 0 )); then status=1; fi
@@ -416,11 +447,11 @@ capture_version_probe_failure() {
     printf '\nprobe exit status: %s\n' "$probe_status"
   } >"$error_file"
 
-  timeout --signal=TERM --kill-after=1s "${DIAGNOSTIC_TIMEOUT_SECONDS}s" \
+  run_bounded_group "$DIAGNOSTIC_TIMEOUT_SECONDS" 1 \
     kubectl --namespace "$namespace" logs "$pod" --container pacman --timestamps=true --tail=80 2>&1 \
     | tail -c 16384 >"$app_logs_file" || true
 
-  if ! timeout --signal=TERM --kill-after=1s "${DIAGNOSTIC_TIMEOUT_SECONDS}s" \
+  if ! run_bounded_group "$DIAGNOSTIC_TIMEOUT_SECONDS" 1 \
     kubectl --kubeconfig "$KUBECONFIG_FILE" --context "$KIND_CONTEXT" \
     --namespace "$namespace" get pod "$pod" --output=json 2>/dev/null \
     | jq -c '{
