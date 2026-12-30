@@ -77,13 +77,16 @@ exit 0
 import os
 import sys
 
+args = sys.argv[1:]
+if args and args[0] in ("-w", "--wait"):
+    args = args[1:]
 if os.getpid() == os.getpgrp():
     child = os.fork()
     if child:
         _, status = os.waitpid(child, 0)
         os._exit(os.waitstatus_to_exitcode(status))
 os.setsid()
-os.execvp(sys.argv[1], sys.argv[1:])
+os.execvp(args[0], args)
 """,
         )
         for tool in ("helm", "cilium", "docker"):
@@ -165,6 +168,39 @@ os.execvp(sys.argv[1], sys.argv[1:])
         self.assertIn("--connect-timeout", self.log.read_text(encoding="utf-8"))
         self.assert_stopped(self.descendant_pid)
         self.assertFalse(self.log.read_text(encoding="utf-8").find("delete") >= 0)
+
+    def test_stalled_command_reaps_descendants_when_timeout_only_kills_direct_child(self):
+        # Emulate uutils/coreutils#15768 on Ubuntu 26.04 where timeout --kill-after
+        # SIGKILLs only the direct child and leaves process-group descendants alive.
+        real_timeout = subprocess.run(
+            ["bash", "-c", "command -v timeout"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        write_executable(
+            self.bin / "timeout",
+            f"""#!/usr/bin/env python3
+import os
+import sys
+
+args = sys.argv[1:]
+if "--foreground" not in args:
+    args = ["--foreground", *args]
+os.execv({real_timeout!r}, [{real_timeout!r}, *args])
+""",
+        )
+        result = self.run_harness(
+            "trap cleanup EXIT\n"
+            "if download_chart cilium https://invalid.example/chart.tgz deadbeef \"$RUNNER_TEMP/chart.tgz\"; then\n"
+            "  exit 0\n"
+            "else\n"
+            "  exit $?\n"
+            "fi",
+            timeout=6,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_stopped(self.descendant_pid)
 
     def test_stalled_kind_create_times_out_and_attempt_marker_triggers_cleanup(self):
         result = self.run_harness(
